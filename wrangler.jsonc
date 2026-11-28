@@ -24,6 +24,11 @@
       "binding": "TURNSTILE_SECRET_KEY",
       "store_id": "fc9ae3a7d41143acb136cca284e0c748",
       "secret_name": "TURNSTILE_SECRET_KEY"
+    },
+    {
+      "binding": "APP_LOGIN_KEY",
+      "store_id": "fc9ae3a7d41143acb136cca284e0c748",
+      "secret_name": "APP_LOGIN_KEY"
     }
   ],
 
