@@ -1,8 +1,10 @@
 const TOKEN_TTL = 60;
 const WINDOW_SECONDS = 1800;
 const MAX_USERS_PER_IP = 5;
-const JWT_TTL = 1800; // 30 minutes
-const JWT_RENEW_INTERVAL = 900; // one-time token lifetime: 15 minutes max
+const JWT_TTL = 3600; // 1 hour
+// One-time token = refresh token: long-lived so the app stays signed in
+// across launches; single-use and rotated on every exchange.
+const ONE_TIME_TOKEN_TTL = 30 * 24 * 3600; // 30 days
 const key = (kind, value) => new Request(`https://login-cache.invalid/${kind}/${encodeURIComponent(value)}`);
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -152,7 +154,7 @@ async function handle(request, env) {
       
       // Generate new one-time token for next renewal
       const newOneTimeToken = `${crypto.randomUUID()}${crypto.randomUUID()}`;
-      await write(key("one-time-token", newOneTimeToken), { username: body.username, ip, expires: Date.now() + JWT_RENEW_INTERVAL * 1000 }, JWT_RENEW_INTERVAL);
+      await write(key("one-time-token", newOneTimeToken), { username: body.username, ip, expires: Date.now() + ONE_TIME_TOKEN_TTL * 1000 }, ONE_TIME_TOKEN_TTL);
       
       return json({ jwt, oneTimeToken: newOneTimeToken });
     }
@@ -162,36 +164,43 @@ async function handle(request, env) {
     const ban = await read(key("ban", ip));
     if (ban?.until > Date.now()) return reject("ip_banned");
     
-    // Verify Turnstile token (required)
-    if (!body.turnstileToken) {
-      console.warn("LOGIN_REJECTED:missing_turnstile");
-      return lost();
-    }
-    
-    try {
-      const turnstileSecret = await readSecret(env, "TURNSTILE_SECRET_KEY");
-      if (!turnstileSecret) {
-        console.error("TURNSTILE_SECRET_KEY not configured");
+    // The iOS app authenticates with a shared app key instead of Turnstile —
+    // it cannot render the widget. The website still requires Turnstile.
+    const appKey = await readSecret(env, "APP_LOGIN_KEY");
+    const isTrustedApp = !!appKey && body.appKey === appKey;
+
+    // Verify Turnstile token (required for the website)
+    if (!isTrustedApp) {
+      if (!body.turnstileToken) {
+        console.warn("LOGIN_REJECTED:missing_turnstile");
         return lost();
       }
-      
-      const verifyResponse = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          secret: turnstileSecret,
-          response: body.turnstileToken,
-          remoteip: ip,
-        }),
-      });
-      const verifyResult = await verifyResponse.json();
-      if (!verifyResult.success) {
-        console.warn("LOGIN_REJECTED:turnstile_failed");
+
+      try {
+        const turnstileSecret = await readSecret(env, "TURNSTILE_SECRET_KEY");
+        if (!turnstileSecret) {
+          console.error("TURNSTILE_SECRET_KEY not configured");
+          return lost();
+        }
+
+        const verifyResponse = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            secret: turnstileSecret,
+            response: body.turnstileToken,
+            remoteip: ip,
+          }),
+        });
+        const verifyResult = await verifyResponse.json();
+        if (!verifyResult.success) {
+          console.warn("LOGIN_REJECTED:turnstile_failed");
+          return lost();
+        }
+      } catch (error) {
+        console.warn("TURNSTILE_VERIFY_ERROR:", error.message);
         return lost();
       }
-    } catch (error) {
-      console.warn("TURNSTILE_VERIFY_ERROR:", error.message);
-      return lost();
     }
     
     const expectedUsername = (await readSecret(env, "MAIN_USERNAME"))?.trim();
@@ -230,7 +239,7 @@ async function handle(request, env) {
     
     // Generate one-time token
     const oneTimeToken = `${crypto.randomUUID()}${crypto.randomUUID()}`;
-    await write(key("one-time-token", oneTimeToken), { username: body.username, ip, expires: Date.now() + JWT_RENEW_INTERVAL * 1000 }, JWT_RENEW_INTERVAL);
+    await write(key("one-time-token", oneTimeToken), { username: body.username, ip, expires: Date.now() + ONE_TIME_TOKEN_TTL * 1000 }, ONE_TIME_TOKEN_TTL);
     
     // Generate initial JWT
     const jwtSecret = await readSecret(env, "JWT_SECRET_KEY");
