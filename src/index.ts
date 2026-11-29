@@ -15,14 +15,19 @@ const notFound = () => new Response(null, {
   status: 404,
   headers: { "Cache-Control": "no-store" },
 });
-// Never resolves: the request dies in the void — no status, no body, as if
-// the URL never existed. Used for every login failure and unknown route.
-const lost = () => new Promise(() => {});
+// Failure response: a bare 404 with NO CORS headers. Browser clients get a
+// CORS/network error ("Failed to fetch") — indistinguishable from an
+// unreachable or nonexistent worker. Non-browser clients just see an empty
+// 404. Used for every login failure, bad payload and unexpected error.
+const ghost = () => new Response(null, {
+  status: 404,
+  headers: { "Cache-Control": "no-store" },
+});
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status,
   headers: { ...corsHeaders, "Content-Type": "application/json", "Cache-Control": "no-store" },
 });
-const read = async (request) => (await caches.default.match(request))?.json() || null;
+const read = async (request): Promise<any> => (await caches.default.match(request))?.json() || null;
 const write = (request, value, ttl) => caches.default.put(request, new Response(JSON.stringify(value), {
   headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${ttl}` },
 }));
@@ -41,15 +46,17 @@ async function readSecret(env, name) {
 }
 function reject(reason) {
   console.warn(`LOGIN_REJECTED:${reason}`);
-  return lost();
+  return ghost();
 }
 
-// Generate JWT
-async function generateJWT(username, ip, secret) {
+// Generate JWT — role ("student" | "parent") rides inside the payload so
+// downstream workers can scope what the session is allowed to do.
+async function generateJWT(username, ip, secret, role = "student") {
   const header = { alg: "HS256", typ: "JWT" };
   const payload = {
     sub: username,
     ip: ip,
+    role,
     iat: Math.floor(Date.now() / 1000),
     exp: Math.floor(Date.now() / 1000) + JWT_TTL,
     jti: crypto.randomUUID(),
@@ -104,13 +111,13 @@ async function verifyJWT(token, secret) {
 
 async function handle(request, env) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders });
-    if (request.method !== "POST") return lost();
+    if (request.method !== "POST") return ghost();
     const url = new URL(request.url);
     // Internal endpoints are only reachable through the AUTH_CLIENT_WORKER
     // service binding (hostname "authentication-client-worker"). Public
     // traffic hits the per-account workers.dev hostname instead.
     const isInternal = url.hostname === "authentication-client-worker";
-    const body = await request.json().catch(() => null);
+    const body: any = await request.json().catch(() => null);
     // Service bindings can rewrite CF-Connecting-IP — internal callers forward
     // the real client IP in X-Lumaris-Client-IP, trusted only on binding calls.
     const ip = (isInternal && request.headers.get("X-Lumaris-Client-IP"))
@@ -143,23 +150,23 @@ async function handle(request, env) {
         return notFound();
       }
       
-      const jwt = await generateJWT(body.username, ip, jwtSecret);
+      const jwt = await generateJWT(body.username, ip, jwtSecret, tokenRecord.role || "student");
       
       // Store JWT in cache
       const jwtKey = key("jwt", jwt);
-      await write(jwtKey, { username: body.username, ip, expires: Date.now() + JWT_TTL * 1000 }, JWT_TTL);
+      await write(jwtKey, { username: body.username, ip, role: tokenRecord.role || "student", expires: Date.now() + JWT_TTL * 1000 }, JWT_TTL);
       
       // Delete one-time token (it can only be used once)
       await caches.default.delete(key("one-time-token", body.oneTimeToken));
       
-      // Generate new one-time token for next renewal
+      // Generate new one-time token for next renewal (role preserved)
       const newOneTimeToken = `${crypto.randomUUID()}${crypto.randomUUID()}`;
-      await write(key("one-time-token", newOneTimeToken), { username: body.username, ip, expires: Date.now() + ONE_TIME_TOKEN_TTL * 1000 }, ONE_TIME_TOKEN_TTL);
+      await write(key("one-time-token", newOneTimeToken), { username: body.username, ip, role: tokenRecord.role || "student", expires: Date.now() + ONE_TIME_TOKEN_TTL * 1000 }, ONE_TIME_TOKEN_TTL);
       
-      return json({ jwt, oneTimeToken: newOneTimeToken });
+      return json({ jwt, oneTimeToken: newOneTimeToken, role: tokenRecord.role || "student" });
     }
 
-    if (url.pathname !== "/api/login") return lost();
+    if (url.pathname !== "/api/login") return ghost();
     if (!body?.username || typeof body.username !== "string" || typeof body.password !== "string") return reject("invalid_payload");
     const ban = await read(key("ban", ip));
     if (ban?.until > Date.now()) return reject("ip_banned");
@@ -173,14 +180,14 @@ async function handle(request, env) {
     if (!isTrustedApp) {
       if (!body.turnstileToken) {
         console.warn("LOGIN_REJECTED:missing_turnstile");
-        return lost();
+        return ghost();
       }
 
       try {
         const turnstileSecret = await readSecret(env, "TURNSTILE_SECRET_KEY");
         if (!turnstileSecret) {
           console.error("TURNSTILE_SECRET_KEY not configured");
-          return lost();
+          return ghost();
         }
 
         const verifyResponse = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
@@ -192,36 +199,46 @@ async function handle(request, env) {
             remoteip: ip,
           }),
         });
-        const verifyResult = await verifyResponse.json();
+        const verifyResult: any = await verifyResponse.json();
         if (!verifyResult.success) {
           console.warn("LOGIN_REJECTED:turnstile_failed");
-          return lost();
+          return ghost();
         }
       } catch (error) {
         console.warn("TURNSTILE_VERIFY_ERROR:", error.message);
-        return lost();
+        return ghost();
       }
     }
     
     const expectedUsername = (await readSecret(env, "MAIN_USERNAME"))?.trim();
     if (!expectedUsername) {
       console.error("LOGIN_REJECTED:missing_main_username");
-      return lost();
+      return ghost();
     }
     if (body.username.trim() !== expectedUsername) return reject("username_mismatch");
     const expected = await readSecret(env, "MAIN_PASSWORD");
     if (!expected) {
       console.error("LOGIN_REJECTED:missing_main_password");
-      return lost();
+      return ghost();
     }
-    const attemptsKey = key("attempts", ip);
-    const attempts = await read(attemptsKey) || { count: 0 };
-    if (body.password !== expected) {
+    // Parents share the username but authenticate with their own password —
+    // the role is baked into the JWT so the site can redirect them to the
+    // parent space and scope their API access.
+    const parentsExpected = await readSecret(env, "PARENTS_PASSWORD");
+    let role = "student";
+    if (body.password === expected) {
+      role = "student";
+    } else if (parentsExpected && body.password === parentsExpected) {
+      role = "parent";
+    } else {
+      const attemptsKey = key("attempts", ip);
+      const attempts = await read(attemptsKey) || { count: 0 };
       attempts.count += 1;
       await write(attemptsKey, attempts, WINDOW_SECONDS);
       if (attempts.count >= 10) await write(key("ban", ip), { until: Date.now() + 600000 }, 600);
       return reject("password_mismatch");
     }
+    const attemptsKey = key("attempts", ip);
     await caches.default.delete(attemptsKey);
     const usersKey = key("users", ip);
     const users = await read(usersKey) || { values: [] };
@@ -239,19 +256,19 @@ async function handle(request, env) {
     
     // Generate one-time token
     const oneTimeToken = `${crypto.randomUUID()}${crypto.randomUUID()}`;
-    await write(key("one-time-token", oneTimeToken), { username: body.username, ip, expires: Date.now() + ONE_TIME_TOKEN_TTL * 1000 }, ONE_TIME_TOKEN_TTL);
+    await write(key("one-time-token", oneTimeToken), { username: body.username, ip, role, expires: Date.now() + ONE_TIME_TOKEN_TTL * 1000 }, ONE_TIME_TOKEN_TTL);
     
     // Generate initial JWT
     const jwtSecret = await readSecret(env, "JWT_SECRET_KEY");
     if (!jwtSecret) {
       console.error("JWT_SECRET_KEY not configured");
-      return lost();
+      return ghost();
     }
     
-    const jwt = await generateJWT(body.username, ip, jwtSecret);
-    await write(key("jwt", jwt), { username: body.username, ip, expires: Date.now() + JWT_TTL * 1000 }, JWT_TTL);
+    const jwt = await generateJWT(body.username, ip, jwtSecret, role);
+    await write(key("jwt", jwt), { username: body.username, ip, role, expires: Date.now() + JWT_TTL * 1000 }, JWT_TTL);
     
-    return json({ jwt, oneTimeToken });
+    return json({ jwt, oneTimeToken, role });
 }
 
 export default {
@@ -259,10 +276,10 @@ export default {
     try {
       return await handle(request, env);
     } catch (error) {
-      // Anything unexpected must look like the URL never existed:
-      // no status, no headers, nothing for the browser to react to.
+      // Anything unexpected must look like the server is unreachable:
+      // empty 404 without CORS — a network error for browser clients.
       console.warn("LOGIN_LOST:", error?.message || error);
-      return lost();
+      return ghost();
     }
   },
 };

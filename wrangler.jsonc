@@ -1,7 +1,7 @@
 {
   // Principal informations
-  "name": "worker_name",
-  "main": "src/index.js",
+  "name": "authentication-client-worker",
+  "main": "src/index.ts",
   "compatibility_date": "2026-07-19",
   "workers_dev": true,
   "compatibility_flags": ["nodejs_compat"],
@@ -29,6 +29,11 @@
       "binding": "APP_LOGIN_KEY",
       "store_id": "fc9ae3a7d41143acb136cca284e0c748",
       "secret_name": "APP_LOGIN_KEY"
+    },
+    {
+      "binding": "PARENTS_PASSWORD",
+      "store_id": "fc9ae3a7d41143acb136cca284e0c748",
+      "secret_name": "PARENTS_PASSWORD"
     }
   ],
 
