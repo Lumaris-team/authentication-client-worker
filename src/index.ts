@@ -5,6 +5,8 @@ const JWT_TTL = 3600; // 1 hour
 // One-time token = refresh token: long-lived so the app stays signed in
 // across launches; single-use and rotated on every exchange.
 const ONE_TIME_TOKEN_TTL = 30 * 24 * 3600; // 30 days
+// "Rester connecté" cookie session — same 30-day window, sliding on use.
+const SESSION_TTL = 30 * 24 * 3600;
 const key = (kind, value) => new Request(`https://login-cache.invalid/${kind}/${encodeURIComponent(value)}`);
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -164,6 +166,58 @@ async function handle(request, env) {
       await write(key("one-time-token", newOneTimeToken), { username: body.username, ip, role: tokenRecord.role || "student", expires: Date.now() + ONE_TIME_TOKEN_TTL * 1000 }, ONE_TIME_TOKEN_TTL);
       
       return json({ jwt, oneTimeToken: newOneTimeToken, role: tokenRecord.role || "student" });
+    }
+
+    // ---- Persistent "rester connecté" sessions (internal only) ----
+    // The website worker holds the sessionId in an HttpOnly cookie; these
+    // endpoints create / resolve / revoke it. Resolve mints a fresh JWT +
+    // rotated one-time token, exactly like /api/renew-jwt.
+
+    if (isInternal && url.pathname === "/api/session/create") {
+      if (!body?.username || !body?.oneTimeToken) return notFound();
+      // The login-issued one-time token proves the credentials were just
+      // checked — require it to be present, valid and matching.
+      const tokenRecord = await read(key("one-time-token", body.oneTimeToken));
+      if (!tokenRecord || tokenRecord.username !== body.username || tokenRecord.expires < Date.now()) {
+        return notFound();
+      }
+      const sessionId = `${crypto.randomUUID()}${crypto.randomUUID()}`;
+      await write(key("session", sessionId), {
+        username: body.username,
+        role: tokenRecord.role || "student",
+        created: Date.now(),
+        expires: Date.now() + SESSION_TTL * 1000,
+      }, SESSION_TTL);
+      return json({ sessionId });
+    }
+
+    if (isInternal && url.pathname === "/api/session/resolve") {
+      if (!body?.sessionId || typeof body.sessionId !== "string") return notFound();
+      const record = await read(key("session", body.sessionId));
+      if (!record || record.expires < Date.now()) return notFound();
+      // Sliding window: every use pushes the 30-day expiry forward.
+      record.expires = Date.now() + SESSION_TTL * 1000;
+      await write(key("session", body.sessionId), record, SESSION_TTL);
+
+      const jwtSecret = await readSecret(env, "JWT_SECRET_KEY");
+      if (!jwtSecret) {
+        console.error("JWT_SECRET_KEY not configured");
+        return notFound();
+      }
+      const role = record.role || "student";
+      const jwt = await generateJWT(record.username, ip, jwtSecret, role);
+      await write(key("jwt", jwt), { username: record.username, ip, role, expires: Date.now() + JWT_TTL * 1000 }, JWT_TTL);
+
+      const oneTimeToken = `${crypto.randomUUID()}${crypto.randomUUID()}`;
+      await write(key("one-time-token", oneTimeToken), { username: record.username, ip, role, expires: Date.now() + ONE_TIME_TOKEN_TTL * 1000 }, ONE_TIME_TOKEN_TTL);
+
+      return json({ jwt, oneTimeToken, username: record.username, role });
+    }
+
+    if (isInternal && url.pathname === "/api/session/revoke") {
+      if (!body?.sessionId || typeof body.sessionId !== "string") return notFound();
+      await caches.default.delete(key("session", body.sessionId));
+      return json({ revoked: true });
     }
 
     if (url.pathname !== "/api/login") return ghost();
