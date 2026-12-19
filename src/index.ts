@@ -46,6 +46,19 @@ async function readSecret(env, name) {
   }
   return null;
 }
+// Comparaison en temps constant de deux chaînes (via leurs empreintes SHA-256).
+async function timingSafeEqualText(a, b) {
+  const encoder = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(a)),
+    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+  ]);
+  const xa = new Uint8Array(da);
+  const xb = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < xa.length; i++) diff |= xa[i] ^ xb[i];
+  return diff === 0 && a.length === b.length;
+}
 function reject(reason) {
   console.warn(`LOGIN_REJECTED:${reason}`);
   return ghost();
@@ -133,6 +146,24 @@ async function handle(request, env) {
         return notFound();
       }
       await caches.default.delete(key("token", body.token));
+      return json({ valid: true });
+    }
+
+    // Vérifie le mot de passe étudiant courant (changement de mot de passe depuis
+    // le site). Internal-only, limité par IP comme la connexion.
+    if (isInternal && url.pathname === "/api/password/verify") {
+      if (typeof body?.password !== "string" || !body.password) return notFound();
+      const attemptsKey = key("password-attempts", ip);
+      const attempts = await read(attemptsKey) || { count: 0 };
+      if (attempts.count >= 10) return json({ error: "too_many_attempts" }, 429);
+      const expected = await readSecret(env, "MAIN_PASSWORD");
+      if (!expected) return json({ error: "unavailable" }, 503);
+      if (!(await timingSafeEqualText(body.password, expected))) {
+        attempts.count += 1;
+        await write(attemptsKey, attempts, WINDOW_SECONDS);
+        return json({ valid: false }, 403);
+      }
+      await caches.default.delete(attemptsKey);
       return json({ valid: true });
     }
 
