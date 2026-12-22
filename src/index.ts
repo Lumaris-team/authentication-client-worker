@@ -180,7 +180,7 @@ async function handle(request, env) {
       const jwtSecret = await readSecret(env, "JWT_SECRET_KEY");
       if (!jwtSecret) {
         console.error("JWT_SECRET_KEY not configured");
-        return notFound();
+        return json({ error: "unavailable" }, 503);
       }
       
       const jwt = await generateJWT(body.username, ip, jwtSecret, tokenRecord.role || "student");
@@ -233,7 +233,7 @@ async function handle(request, env) {
       const jwtSecret = await readSecret(env, "JWT_SECRET_KEY");
       if (!jwtSecret) {
         console.error("JWT_SECRET_KEY not configured");
-        return notFound();
+        return json({ error: "unavailable" }, 503);
       }
       const role = record.role || "student";
       const jwt = await generateJWT(record.username, ip, jwtSecret, role);
@@ -364,6 +364,9 @@ export default {
       // Anything unexpected must look like the server is unreachable:
       // empty 404 without CORS — a network error for browser clients.
       console.warn("LOGIN_LOST:", error?.message || error);
+      if (new URL(request.url).hostname === "authentication-client-worker") {
+        return json({ error: "unavailable" }, 503);
+      }
       return ghost();
     }
   },
