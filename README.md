@@ -1,20 +1,9 @@
-# Repository Template
+# Authentification d’une instance Lumaris
 
-This is a repository template for Cloudflare Workers projects.
-# authentication-client-worker
+Ce Worker vérifie les identifiants de l’instance et délivre les sessions élève et parent. Les identifiants du compte, le mot de passe parent et les paramètres Turnstile et application se configurent dans le coffre de secrets du compte cible, selon les bindings de `wrangler.jsonc`. Choisir deux mots de passe distincts pour les deux rôles.
 
-Deployment configuration refreshed.
+Le Worker de mise à jour crée le secret privé `JWT_SECRET_KEY` sur ce service lors de la migration. Pour une installation indépendante, fournir un secret aléatoire propre au compte dans les secrets du Worker. Aucune valeur ne doit être publiée dans le dépôt ou le navigateur.
 
-Worker de connexion par pseudo pour un compte Cloudflare individuel.
+Appliquer la migration SQLite du Durable Object `SessionRegistry` et vérifier la liaison `AUTH_STATE`. Déployer avec la version correspondante de `main-client-worker`. Prévoir une nouvelle connexion des utilisateurs après la migration. Le renouvellement est limité à 30 jours à partir de la connexion initiale. Un changement de réseau ne doit pas obliger à se reconnecter.
 
-Configurer dans le Secret Store Cloudflare du compte cible deux bindings nommés
-`MAIN_USERNAME` et `MAIN_PASSWORD`.
-
-- `MAIN_USERNAME` : le pseudo autorisé pour se connecter.
-- `MAIN_PASSWORD` : le mot de passe associé à ce pseudo.
-
-Ces deux secrets doivent être déclarés dans `wrangler.jsonc` (section `secrets_store_secrets`) et leurs valeurs doivent être renseignées dans le Secret Store Cloudflare du compte cible (via le dashboard Cloudflare ou `wrangler secret put`).
-
-Après validation, le Worker crée un jeton aléatoire à usage unique, valable
-60 secondes et lié à l'adresse IP fournie. Une IP est bannie 10 minutes après
-10 échecs et ne peut pas valider plus de cinq pseudos différents sur 30 minutes.
+Les tests locaux utilisent Miniflare. Le test d’intégration complet nécessite le dépôt voisin `main-client-worker`.

@@ -3,8 +3,12 @@
   "name": "authentication-client-worker",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-19",
+  "preview_urls": false,
   "workers_dev": true,
   "compatibility_flags": ["nodejs_compat"],
+
+  "durable_objects": { "bindings": [{ "name":"AUTH_STATE", "class_name":"SessionRegistry" }] },
+  "migrations": [{ "tag":"v1", "new_sqlite_classes":["SessionRegistry"] }],
 
   // Secret Store bindings — injectés automatiquement par update-client-account
   // via wrangler deploy qui gère nativement le type secret_store_secret.
@@ -44,10 +48,10 @@
     "logs": {
       "enabled": true,
       "head_sampling_rate": 1,
-      "invocation_logs": true
+      "invocation_logs": false
     },
     "traces": {
-      "enabled": true,
+      "enabled": false,
       "head_sampling_rate": 1
     }
   }
