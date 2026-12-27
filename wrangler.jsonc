@@ -10,6 +10,16 @@
   "durable_objects": { "bindings": [{ "name":"AUTH_STATE", "class_name":"SessionRegistry" }] },
   "migrations": [{ "tag":"v1", "new_sqlite_classes":["SessionRegistry"] }],
 
+  // Journal des tentatives de connexion — même base D1 `settings` que les
+  // autres workers du compte, lue par crons-client-worker pour les alertes.
+  "d1_databases": [
+    {
+      "binding": "settings",
+      "database_name": "settings",
+      "database_id": "3d41d88a-e2f3-4b30-bfec-97fc49a4004a"
+    }
+  ],
+
   // Secret Store bindings — injectés automatiquement par update-client-account
   // via wrangler deploy qui gère nativement le type secret_store_secret.
   // Remplacer "fc9ae3a7d41143acb136cca284e0c748" par l'ID du Secret Store du compte cible.

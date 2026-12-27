@@ -58,6 +58,91 @@ function reject(reason) {
   return ghost();
 }
 
+// Journal des tentatives de connexion dans la base `settings` partagée —
+// lu par crons-client-worker pour détecter les attaques et notifier
+// l'utilisateur, et par la route interne /api/logins pour l'historique
+// « Connexions » de la page Compte. Best-effort : ne doit jamais faire
+// échouer une connexion.
+let loginSchemaReady = false;
+async function ensureLoginSchema(db) {
+  if (loginSchemaReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS login_attempts (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    network TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'web',
+    account TEXT
+  )`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_login_attempts_created ON login_attempts(created_at)`).run();
+  loginSchemaReady = true;
+}
+async function logAttempt(env, network, outcome, channel, account) {
+  try {
+    const db = env.settings;
+    if (!db?.prepare) return;
+    await ensureLoginSchema(db);
+    await db.prepare(
+      `INSERT INTO login_attempts (id, network, outcome, channel, account) VALUES (?, ?, ?, ?, ?)`
+    ).bind(crypto.randomUUID(), network, outcome, channel, account ?? null).run();
+  } catch { /* best-effort */ }
+}
+
+// Log « special » observable dans Workers Observability : une ligne JSON
+// par connexion réussie, sans stockage tiers. Le même événement est
+// persisté dans login_attempts (D1 first-party) pour être relu par
+// /api/logins — Observability n'est pas requêtable depuis un Worker.
+function logLoginSuccess(account, role, channel, network) {
+  console.log(JSON.stringify({
+    lumaris_event: "login_success",
+    v: 1,
+    account,
+    role,
+    channel,
+    network,
+    ts: new Date().toISOString(),
+  }));
+}
+
+// GET-like pagination over successful logins, newest first. `cursor` is the
+// rowid of the last row of the previous page — each call is a single bounded
+// query, so the scan never runs unbounded through the whole table.
+async function listLogins(env, { cursor, limit, account }) {
+  const db = env.settings;
+  if (!db?.prepare) return { logins: [], nextCursor: null, hasMore: false };
+  try {
+    await ensureLoginSchema(db);
+  } catch {
+    return { logins: [], nextCursor: null, hasMore: false };
+  }
+  const pageSize = Math.min(Math.max(Number.parseInt(limit, 10) || 20, 1), 50);
+  const after = /^\d+$/.test(String(cursor ?? "")) ? Number(cursor) : null;
+  const sql = `SELECT rowid AS seq, created_at, channel, account
+     FROM login_attempts
+    WHERE outcome = 'success'
+      ${typeof account === "string" && account ? "AND account = ?" : ""}
+      ${after !== null ? "AND rowid < ?" : ""}
+    ORDER BY rowid DESC
+    LIMIT ?`;
+  const binds = [];
+  if (typeof account === "string" && account) binds.push(account);
+  if (after !== null) binds.push(after);
+  binds.push(pageSize + 1);
+  const { results } = await db.prepare(sql).bind(...binds).all();
+  const rows = (results || []).slice(0, pageSize);
+  const hasMore = (results || []).length > pageSize;
+  return {
+    logins: rows.map((row) => ({
+      seq: row.seq,
+      at: row.created_at,
+      channel: row.channel === "app" ? "app" : "web",
+      account: row.account ?? null,
+    })),
+    nextCursor: rows.length ? String(rows[rows.length - 1].seq) : null,
+    hasMore,
+  };
+}
+
 // Generate JWT — role ("student" | "parent") rides inside the payload so
 // downstream workers can scope what the session is allowed to do.
 async function issue(record, secret) {
@@ -187,23 +272,33 @@ async function handle(request, env) {
           });
           return issue(record,secret);
         }
+        case "/api/logins":
+          return json(await listLogins(env, body ?? {}));
         default: return notFound();
       }
     }
 
     if (url.pathname !== "/api/login") return ghost();
-    if (!body?.username || typeof body.username !== "string" || typeof body.password !== "string") return reject("invalid_payload");
 
-    
+    // Empreinte réseau (jamais l'IP en clair) — sert au rate-limit ET au journal.
+    const network = await fingerprint(ip);
+
     // The iOS app authenticates with a shared app key instead of Turnstile —
     // it cannot render the widget. The website still requires Turnstile.
     const appKey = await readSecret(env, "APP_LOGIN_KEY");
     const isTrustedApp = !origin && !!appKey && typeof body.appKey === "string" && await timingSafeEqualText(body.appKey,appKey);
+    const attemptChannel = isTrustedApp ? "app" : "web";
+
+    if (!body?.username || typeof body.username !== "string" || typeof body.password !== "string") {
+      await logAttempt(env, network, "invalid_payload", attemptChannel, null);
+      return reject("invalid_payload");
+    }
 
     // Verify Turnstile token (required for the website)
     if (!isTrustedApp) {
       if (!body.turnstileToken) {
         console.warn("LOGIN_REJECTED:missing_turnstile");
+        await logAttempt(env, network, "missing_turnstile", attemptChannel, null);
         return ghost();
       }
 
@@ -226,22 +321,29 @@ async function handle(request, env) {
         const verifyResult: any = await verifyResponse.json();
         if (!verifyResult.success || verifyResult.hostname !== new URL(SITE).hostname) {
           console.warn("LOGIN_REJECTED:turnstile_failed");
+          await logAttempt(env, network, "turnstile_failed", attemptChannel, null);
           return ghost();
         }
       } catch (error) {
         console.warn("TURNSTILE_VERIFY_ERROR");
+        await logAttempt(env, network, "turnstile_error", attemptChannel, null);
         return ghost();
       }
     }
-    
-    const network = await fingerprint(ip);
-    if (!await sessions(env,"attempt",{network})) return reject("rate_limited");
+
+    if (!await sessions(env,"attempt",{network})) {
+      await logAttempt(env, network, "rate_limited", attemptChannel, null);
+      return reject("rate_limited");
+    }
     const expectedUsername = (await readSecret(env, "MAIN_USERNAME"))?.trim();
     if (!expectedUsername) {
       console.error("LOGIN_REJECTED:missing_main_username");
       return ghost();
     }
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(body.username) || body.username !== expectedUsername) return reject("username_mismatch");
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(body.username) || body.username !== expectedUsername) {
+      await logAttempt(env, network, "username_mismatch", attemptChannel, expectedUsername);
+      return reject("username_mismatch");
+    }
     const expected = await readSecret(env, "MAIN_PASSWORD");
     if (!expected) {
       console.error("LOGIN_REJECTED:missing_main_password");
@@ -259,8 +361,11 @@ async function handle(request, env) {
     } else if (parentsExpected && parentOk) {
       role = "parent";
     } else {
+      await logAttempt(env, network, "password_mismatch", attemptChannel, expectedUsername);
       return reject("password_mismatch");
     }
+    await logAttempt(env, network, "success", attemptChannel, expectedUsername);
+    logLoginSuccess(expectedUsername, role, attemptChannel, network);
     await sessions(env,"clearAttempts",{network});
     const jwtSecret = await readSecret(env,"JWT_SECRET_KEY");
     if (!jwtSecret) return ghost();
