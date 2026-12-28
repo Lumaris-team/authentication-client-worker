@@ -119,81 +119,48 @@ test('concurrent password checks share a fixed attempt budget across session res
     {'X-Lumaris-Client-IP':'192.0.2.1'})).status,200);
 });
 
-test('native ED import, marks, timetable, homework, binary and multipart through the real service bindings',async t=>{
+test('client-fed ED imports update mirrors without retaining sessions or file relays',async t=>{
   const sources=['../main-client-worker/src/index.ts','../ed_client_worker/src/index.ts'];
   if (!sources.every(path=>existsSync(path))) return t.skip('requires sibling Workers');
   const [main,ed]=await Promise.all(sources.map(async file=>(await build({
     entryPoints:[file],platform:'node',external:['cloudflare:workers'],bundle:true,format:'esm',write:false
   })).outputFiles[0].text));
   const common={modules:true,compatibilityDate:'2026-07-19',compatibilityFlags:['nodejs_compat']};
-  const notes={code:200,data:{notes:[{valeur:'7,5',noteSur:10,libelleMatiere:'Arts',codePeriode:'A001'}]}};
   const date=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Paris'}).format(new Date());
-  const timetable={code:200,data:[{date,horaireDebut:'08:15',horaireFin:'09:15',libelle:'Arts'}]};
-  const homeworks={code:200,data:{[date]:[{idDevoir:140991,matiere:'Arts',titre:'Dessin',fait:false}]}};
-  const path='\\RNE\\W\\17\\Été #2.pdf';
-  let upload, expired=false;
-  const provider=async req=>{
-    assert.equal(req.headers.get('x-token'),'sample-session');
-    const url=new URL(req.url);
-    if(expired) return Response.json({code:525});
-    if(url.pathname.endsWith('/notes.awp')) return Response.json(notes);
-    if(url.pathname.endsWith('/emploidutemps.awp')) return Response.json(timetable);
-    if(url.pathname.endsWith('/cahierdetexte.awp')) return Response.json({code:200});
-    if(url.pathname.endsWith('/cloud/W/17.awp')) return Response.json({code:200,data:[{type:'file',id:path,libelle:'Été #2.pdf'}]});
-    if(url.pathname.endsWith('/telechargement.awp')) {
-      assert.equal(new URLSearchParams(await req.text()).get('fichierId'),path);
-      return new Response(new Uint8Array([37,80,68,70]),{headers:{'content-type':'application/pdf'}});
-    }
-    if(url.pathname.endsWith('/televersement.awp')){
-      const form=await req.formData();
-      upload=[url.searchParams.get('dest'),await form.get('file').text()];
-      return Response.json({code:200,data:{}});
-    }
-    return Response.json({code:404});
+  const payloads={
+    grades:{notes:{code:200,data:{notes:[{valeur:'7,5',noteSur:10,libelleMatiere:'Arts',codePeriode:'A001',nomEleve:'Élève'}]}}},
+    timetable:{code:200,data:[{date,horaireDebut:'08:15',horaireFin:'09:15',libelle:'Arts',enseignant:'Professeur'}]},
+    homeworks:{code:200,data:{[date]:[{idDevoir:140991,matiere:'Arts',titre:'Dessin',fait:false,enseignant:'Professeur',nomEleve:'Élève'}]}},
   };
   const mf=new Miniflare(convertV4MiniflareOptions({workers:[
     {...common,name:'main',script:main,serviceBindings:{AUTH_CLIENT_WORKER:'auth',ED_CLIENT:'ed'},d1Databases:{school_data:'school'}},
     {...common,name:'auth',script:bundle.outputFiles[0].text,bindings,durableObjects:{AUTH_STATE:{className:'SessionRegistry',useSQLite:true}}},
-    {...common,name:'ed',script:ed,serviceBindings:{EGRESS:provider},d1Databases:{SCHOOL_DATA:'school'}}
+    {...common,name:'ed',script:ed,d1Databases:{SCHOOL_DATA:'school'}}
   ]}));
   t.after(()=>mf.dispose());
   const auth=await mf.getWorker('auth'), account=await mf.getWorker('main');
   const session=await (await auth.fetch('https://auth.test/api/login',{method:'POST',
     body:JSON.stringify({username:bindings.MAIN_USERNAME,password:bindings.MAIN_PASSWORD,appKey:bindings.APP_LOGIN_KEY})})).json();
-  const api=async(path,body,grant)=>{
-    const multipart=body instanceof FormData ? new Response(body) : null;
-    return account.fetch('https://main.test/api/'+path,{
-    method:body?'POST':'GET',headers:{authorization:grant?'LumarisFiles '+grant:'Bearer '+session.jwt,
-      filter:'true','content-type':multipart?.headers.get('content-type') || 'application/json'},
-      body:multipart?await multipart.arrayBuffer():JSON.stringify(body)
-    });
-  };
-  const result=async(...args)=>{
-    const response=await api(...args);
-    assert.equal(response.status,200,args[0]);
+  const api=(path,body)=>account.fetch('https://main.test/api/'+path,{method:body?'POST':'GET',headers:{
+    authorization:'Bearer '+session.jwt,filter:'true','content-type':'application/json'
+  },body:body?JSON.stringify(body):undefined});
+  const result=async(path,body)=>{
+    const response=await api(path,body);
+    assert.equal(response.status,200,path);
     return (await response.json()).resp;
   };
-  const imported=await result('ed/session/full',{token:'sample-session',eleveId:81,payloads:{grades:{notes},homeworks,timetable}});
-  assert.equal(imported.data.averages.trimestre1.moyenne_generale,15);
-  assert.equal(imported.sync.timetable.stored,true);
-  assert.equal(imported.data.subjects.subjects[0].name,"Arts");
+  const imported=await result('ed/import',{token:'must-not-persist',GTK:'must-not-persist',payloads});
+  assert.deepEqual(imported.imported,{grades:true,homeworks:true,timetable:true});
   assert.equal((await result('ed/grades')).trimestre1.Arts.length,1);
   assert.equal(Object.values((await result('ed/timetable')).semaineA).flat()[0].horaireDebut,'08:15');
-  assert.equal((await result('ed/homeworks',{id:140991,done:true})).done,true);
-  const {grant}=await result('files/grant',{});
-  assert.equal((await result('ed/files/list/W:17',undefined,grant)).files[0].id,path);
-  const download=await api('ed/files/download/'+encodeURIComponent(path),undefined,grant);
-  assert.equal(download.status,200);
-  assert.equal(await download.text(),'%PDF');
-  const form=new FormData();
-  form.set('parent','\\RNE\\E\\81\\Dossier');
-  form.set('file',new Blob(['Été']),'test.txt');
-  assert.equal((await result('ed/files/upload',form,grant)).ok,true);
-  assert.deepEqual(upload,['\\RNE\\E\\81\\Dossier','Été']);
-  assert.equal((await api('ed/files/delete',{},grant)).status,403);
-  expired=true;
-  assert.equal((await api('ed/files/list/E',undefined,grant)).status,409);
-  assert.equal((await api('ed/files/download/'+encodeURIComponent(path),undefined,grant)).status,409);
-  assert.equal((await result('ed/grades'))._mirror,true);
-  assert.equal((await result('ed/timetable'))._mirror,true);
+  assert.equal(Object.values((await result('ed/homeworks')).data)[0][0].titre,'Dessin');
+  assert.equal((await api('ed/files/list/E')).status,404);
+
+  const db=await mf.getD1Database('school_data');
+  const oldTables=await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('ed_imports','ed_session','ed_device')").all();
+  assert.deepEqual(oldTables.results,[]);
+  const stored=await db.prepare('SELECT raw FROM ed_homeworks WHERE id_devoir = ?').bind('140991').first();
+  assert.equal(stored.raw.includes('must-not-persist'),false);
+  assert.equal(stored.raw.includes('nomEleve'),false);
+  assert.equal(stored.raw.includes('enseignant'),false);
 });
