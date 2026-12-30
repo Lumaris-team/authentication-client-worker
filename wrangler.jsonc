@@ -16,37 +16,37 @@
     {
       "binding": "settings",
       "database_name": "settings",
-      "database_id": "3d41d88a-e2f3-4b30-bfec-97fc49a4004a"
+      "database_id": "__D1_ID_settings__"
     }
   ],
 
   // Secret Store bindings — injectés automatiquement par update-client-account
   // via wrangler deploy qui gère nativement le type secret_store_secret.
-  // Remplacer "fc9ae3a7d41143acb136cca284e0c748" par l'ID du Secret Store du compte cible.
+  // Remplacer "__SECRET_STORE_ID__" par l'ID du Secret Store du compte cible.
   "secrets_store_secrets": [
     {
       "binding": "MAIN_USERNAME",
-      "store_id": "fc9ae3a7d41143acb136cca284e0c748",
+      "store_id": "__SECRET_STORE_ID__",
       "secret_name": "MAIN_USERNAME"
     },
     {
       "binding": "MAIN_PASSWORD",
-      "store_id": "fc9ae3a7d41143acb136cca284e0c748",
+      "store_id": "__SECRET_STORE_ID__",
       "secret_name": "MAIN_PASSWORD"
     },
     {
       "binding": "TURNSTILE_SECRET_KEY",
-      "store_id": "fc9ae3a7d41143acb136cca284e0c748",
+      "store_id": "__SECRET_STORE_ID__",
       "secret_name": "TURNSTILE_SECRET_KEY"
     },
     {
       "binding": "APP_LOGIN_KEY",
-      "store_id": "fc9ae3a7d41143acb136cca284e0c748",
+      "store_id": "__SECRET_STORE_ID__",
       "secret_name": "APP_LOGIN_KEY"
     },
     {
       "binding": "PARENTS_PASSWORD",
-      "store_id": "fc9ae3a7d41143acb136cca284e0c748",
+      "store_id": "__SECRET_STORE_ID__",
       "secret_name": "PARENTS_PASSWORD"
     }
   ],
