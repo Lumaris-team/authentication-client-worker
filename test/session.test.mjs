@@ -46,6 +46,19 @@ test('a session reset ends all logins, and public requests cannot invoke registr
   await post('session/reset',{});
   for (const token of [a.jwt,b.jwt]) assert.equal((await (await post('session/check',{token})).json()).valid,false);
 });
+test('a parent password change ends parent sessions only', async t=>{
+  const {post,login} = await setup(t);
+  const student = await login('student-test'), parent = await login();
+  const valid = async token => (await (await post('session/check',{token})).json()).valid;
+  assert.equal((await post('session/reset-role',{role:'parent'},{},'auth.test')).status,404);
+  assert.equal((await post('session/reset-role',{role:'other'})).status,404);
+  assert.equal(await valid(parent.jwt),true);
+  assert.equal((await post('session/reset-role',{role:'parent'})).status,200);
+  assert.equal(await valid(parent.jwt),false);
+  assert.equal(await valid(student.jwt),true);
+  assert.equal((await post('password/verify',{password:'parent-test',role:'parent'})).status,200);
+  assert.equal((await post('password/verify',{password:'student-test',role:'parent'})).status,403);
+});
 test('unavailable storage is distinct from expired or missing credentials', async t=>{
   const {post}=await setup(t,false);
   assert.equal((await post('session/resolve',{sessionId:'expired'})).status,503);

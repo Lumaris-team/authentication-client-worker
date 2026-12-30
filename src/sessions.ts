@@ -34,6 +34,7 @@ export class SessionRegistry {
     if (op === "attempt" || op === "clearAttempts") {
       const key = input.network;
       if (!/^[a-f0-9]{64}$/.test(key)) return Response.json(false);
+      const limit = Number.isSafeInteger(input.limit) && input.limit > 0 ? input.limit : 10;
       return Response.json(await this.storage.transaction(async tx => {
         if (op === "clearAttempts") {
           await tx.delete(key);
@@ -41,7 +42,7 @@ export class SessionRegistry {
         }
         let bucket = await tx.get<{expires:number,count:number}>(key);
         if (!bucket || bucket.expires <= now) bucket = {expires:now+600_000,count:0};
-        if (bucket.count >= 10) return false;
+        if (bucket.count >= limit) return false;
         bucket.count++;
         await tx.put(key,bucket);
         if (!await tx.getAlarm()) await tx.setAlarm(bucket.expires);
@@ -51,6 +52,16 @@ export class SessionRegistry {
     const sid = op === "start" ? crypto.randomUUID() : input.sid || String(input.proof || "").split(".")[0];
     if (op === "reset") {
       await this.storage.deleteAll();
+      return Response.json({revoked:true});
+    }
+    // A changed parent password ends parent sessions, not the student's.
+    if (op === "reset-role") {
+      if (!["student","parent"].includes(input.role)) return Response.json(null);
+      await this.storage.transaction(async tx => {
+        const entries = await tx.list<{role:string}>();
+        const ids = [...entries].filter(([,row]) => row.role === input.role).map(([id]) => id);
+        for (let i=0; i<ids.length; i+=128) await tx.delete(ids.slice(i,i+128));
+      });
       return Response.json({revoked:true});
     }
     if (!SID.test(sid)) return Response.json(null);

@@ -2,6 +2,9 @@ import { sessions, fingerprint, SessionRegistry } from "./sessions.js";
 export { SessionRegistry };
 
 const JWT_TTL = 3600;
+// Ceiling per account and ten-minute window, all networks combined. The
+// per-network limit alone does not stop guesses spread over many addresses.
+const ACCOUNT_ATTEMPTS = 100;
 const SITE = "https://lumaris.fr.eu.org";
 const corsHeaders = {
   "Access-Control-Allow-Origin": SITE,
@@ -231,8 +234,10 @@ async function handle(request, env) {
       if (typeof body?.password !== "string" || !body.password) return notFound();
       const network = await fingerprint(ip);
       if (!await sessions(env,"attempt",{network})) return json({error:"too_many_attempts"},429);
-      const expected = await readSecret(env, "MAIN_PASSWORD");
-      if (!expected) return json({ error: "unavailable" }, 503);
+      const parent = body.role === "parent";
+      const expected = await readSecret(env, parent ? "PARENTS_PASSWORD" : "MAIN_PASSWORD");
+      // The parent password is optional: nothing can match when it is unset.
+      if (!expected) return parent ? json({ valid: false }, 403) : json({ error: "unavailable" }, 503);
       if (!(await timingSafeEqualText(body.password, expected))) {
         return json({ valid: false }, 403);
       }
@@ -248,6 +253,10 @@ async function handle(request, env) {
           return json(await sessions(env,"files-check",{proof:body.grant}) || {valid:false});
         case "/api/session/reset":
           return json(await sessions(env,"reset",{}));
+        case "/api/session/reset-role": {
+          const result = await sessions(env,"reset-role",{role:body.role});
+          return result ? json(result) : notFound();
+        }
         case "/api/session/check":
           {
           const payload = await validate(env,body.token);
@@ -343,6 +352,11 @@ async function handle(request, env) {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(body.username) || body.username !== expectedUsername) {
       await logAttempt(env, network, "username_mismatch", attemptChannel, expectedUsername);
       return reject("username_mismatch");
+    }
+    const accountKey = await fingerprint("account:" + expectedUsername);
+    if (!await sessions(env,"attempt",{network:accountKey,limit:ACCOUNT_ATTEMPTS})) {
+      await logAttempt(env, network, "rate_limited", attemptChannel, expectedUsername);
+      return reject("account_rate_limited");
     }
     const expected = await readSecret(env, "MAIN_PASSWORD");
     if (!expected) {
