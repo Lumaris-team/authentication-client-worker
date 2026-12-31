@@ -1,4 +1,4 @@
-import { sessions, fingerprint, SessionRegistry } from "./sessions.js";
+import { sessions, fingerprint, isPasswordHash, SessionRegistry } from "./sessions.js";
 export { SessionRegistry };
 
 const JWT_TTL = 3600;
@@ -55,6 +55,13 @@ async function timingSafeEqualText(a, b) {
   let diff = 0;
   for (let i = 0; i < xa.length; i++) diff |= xa[i] ^ xb[i];
   return diff === 0 && a.length === b.length;
+}
+// New passwords are stored hashed. A clear value set before this version, or
+// typed in the Cloudflare dashboard, keeps working until the next change.
+async function passwordMatches(env, password, stored) {
+  return isPasswordHash(stored)
+    ? await sessions(env,"password-check",{password,stored}) === true
+    : timingSafeEqualText(password, stored);
 }
 function reject(reason) {
   console.warn(`LOGIN_REJECTED:${reason}`);
@@ -238,7 +245,7 @@ async function handle(request, env) {
       const expected = await readSecret(env, parent ? "PARENTS_PASSWORD" : "MAIN_PASSWORD");
       // The parent password is optional: nothing can match when it is unset.
       if (!expected) return parent ? json({ valid: false }, 403) : json({ error: "unavailable" }, 503);
-      if (!(await timingSafeEqualText(body.password, expected))) {
+      if (!(await passwordMatches(env, body.password, expected))) {
         return json({ valid: false }, 403);
       }
       await sessions(env,"clearAttempts",{network});
@@ -247,6 +254,13 @@ async function handle(request, env) {
 
     if (isInternal) {
       switch (url.pathname) {
+        // main-client-worker stores this hash, never the password itself.
+        case "/api/password/hash": {
+          if (typeof body?.password !== "string" || !body.password || body.password.length > 200) return notFound();
+          const {hash} = await sessions(env,"password-hash",{password:body.password});
+          return isPasswordHash(hash) && await passwordMatches(env,body.password,hash)
+            ? json({hash}) : json({error:"unavailable"},503);
+        }
         case "/api/session/files-grant":
           return json(await sessions(env,"files-grant",{sid:body.sid,proof:body.previous}) || {valid:false});
         case "/api/session/files-check":
@@ -368,8 +382,8 @@ async function handle(request, env) {
     // parent space and scope their API access.
     const parentsExpected = await readSecret(env, "PARENTS_PASSWORD");
     let role = "student";
-    const studentOk = await timingSafeEqualText(body.password,expected);
-    const parentOk = await timingSafeEqualText(body.password,parentsExpected || expected);
+    const studentOk = await passwordMatches(env,body.password,expected);
+    const parentOk = await passwordMatches(env,body.password,parentsExpected || expected);
     if (studentOk) {
       role = "student";
     } else if (parentsExpected && parentOk) {

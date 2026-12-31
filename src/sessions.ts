@@ -10,9 +10,49 @@ export async function fingerprint(value) {
   return Array.from(new Uint8Array(digest), x => x.toString(16).padStart(2,"0")).join("");
 }
 
+// Password hashes: pbkdf2-sha256$<rounds>$<iterations>$<salt>$<key>.
+// Workers cap one PBKDF2 call at 100,000 iterations, so each round derives
+// from the previous key. The work runs in the Durable Object, whose CPU
+// budget is far above the one of a login request.
+const HASH_PREFIX = "pbkdf2-sha256$";
+const HASH_FORMAT = /^pbkdf2-sha256\$([1-9]\d?)\$([1-9]\d{3,5})\$([A-Za-z0-9+/]{22}==)\$([A-Za-z0-9+/]{43}=)$/;
+const HASH_ROUNDS = 6;
+const HASH_ITERATIONS = 100_000;
+const toBase64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+const fromBase64 = (text: string) => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+
+export const isPasswordHash = value => typeof value === "string" && value.startsWith(HASH_PREFIX);
+
+async function derive(password: string, salt: Uint8Array, rounds: number, iterations: number) {
+  let key: Uint8Array = new TextEncoder().encode(password);
+  for (let i = 0; i < rounds; i++) {
+    const material = await crypto.subtle.importKey("raw", key as any, "PBKDF2", false, ["deriveBits"]);
+    key = new Uint8Array(await crypto.subtle.deriveBits(
+      {name:"PBKDF2", hash:"SHA-256", salt:salt as any, iterations}, material, 256));
+  }
+  return key;
+}
+
+async function hashPassword(password: string) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await derive(password, salt, HASH_ROUNDS, HASH_ITERATIONS);
+  return `${HASH_PREFIX}${HASH_ROUNDS}$${HASH_ITERATIONS}$${toBase64(salt)}$${toBase64(key)}`;
+}
+
+async function matchesHash(password: string, stored: string) {
+  const parts = HASH_FORMAT.exec(stored);
+  if (!parts || Number(parts[2]) > HASH_ITERATIONS) return false;
+  const expected = fromBase64(parts[4]);
+  const actual = await derive(password, fromBase64(parts[3]), Number(parts[1]), Number(parts[2]));
+  let diff = actual.length ^ expected.length;
+  for (let i = 0; i < expected.length; i++) diff |= actual[i] ^ expected[i];
+  return diff === 0;
+}
+
 export async function sessions(env, operation, input) {
   const binding = env.AUTH_STATE;
-  const name = operation === "attempt" || operation === "clearAttempts" ? "attempts" : "account-sessions";
+  const name = operation === "attempt" || operation === "clearAttempts" ? "attempts"
+    : operation.startsWith("password-") ? "passwords" : "account-sessions";
   const store = binding.get(binding.idFromName(name));
   const response = await store.fetch("https://sessions.internal/"+operation,{
     method:"POST", body:JSON.stringify(input),
@@ -29,6 +69,9 @@ export class SessionRegistry {
     const op = new URL(request.url).pathname.slice(1);
     const input:any = await request.json();
     const now = Date.now();
+    // Nothing is stored here: the password only lives for this computation.
+    if (op === "password-hash") return Response.json({hash:await hashPassword(String(input.password))});
+    if (op === "password-check") return Response.json(await matchesHash(String(input.password), String(input.stored)));
     // Separate from user sessions, so a sign-out cannot reset throttling.
     // Reserve a slot before checking the password, including concurrent calls.
     if (op === "attempt" || op === "clearAttempts") {

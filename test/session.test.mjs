@@ -7,9 +7,9 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 const bindings = {JWT_SECRET_KEY:'local-test-only',MAIN_USERNAME:'Camille',MAIN_PASSWORD:'student-test',
   PARENTS_PASSWORD:'parent-test',APP_LOGIN_KEY:'native-test'};
 const bundle = await build({entryPoints:['src/index.ts'],bundle:true,format:'esm',write:false,platform:'browser'});
-async function setup(t,registry=true) {
+async function setup(t,registry=true,overrides={}) {
   const mf = new Miniflare(convertV4MiniflareOptions({modules:true, script:bundle.outputFiles[0].text,
-    compatibilityDate:'2026-07-19',bindings,
+    compatibilityDate:'2026-07-19',bindings:{...bindings,...overrides},
     durableObjects:registry?{AUTH_STATE:{className:'SessionRegistry',useSQLite:true}}:{}}));
   t.after(()=>mf.dispose());
   const worker = await mf.getWorker();
@@ -58,6 +58,57 @@ test('a parent password change ends parent sessions only', async t=>{
   assert.equal(await valid(student.jwt),true);
   assert.equal((await post('password/verify',{password:'parent-test',role:'parent'})).status,200);
   assert.equal((await post('password/verify',{password:'student-test',role:'parent'})).status,403);
+});
+test('passwords are salted, hashed and never usable as their own hash', async t=>{
+  const {post} = await setup(t);
+  const hashOf = async password => (await (await post('password/hash',{password})).json()).hash;
+  const student = await hashOf('student-hashed'), again = await hashOf('student-hashed'), parent = await hashOf('parent-hashed');
+  assert.match(student,/^pbkdf2-sha256\$6\$100000\$/);
+  assert.notEqual(student,again);
+  assert.equal(student.includes('student-hashed'),false);
+  assert.equal((await post('password/hash',{password:'x'.repeat(201)})).status,404);
+  assert.equal((await post('password/hash',{password:'student-hashed'},{},'auth.test')).status,404);
+
+  const hashed = await setup(t,true,{MAIN_PASSWORD:student,PARENTS_PASSWORD:parent});
+  const attempt = password => hashed.post('login',{username:'Camille',password,appKey:bindings.APP_LOGIN_KEY},{},'auth.test');
+  assert.equal((await (await attempt('student-hashed')).json()).role,'student');
+  assert.equal((await (await attempt('parent-hashed')).json()).role,'parent');
+  for (const password of ['wrong',student,'student-hashed ']) assert.equal((await attempt(password)).status,404);
+  assert.equal((await hashed.post('password/verify',{password:'student-hashed'})).status,200);
+  assert.equal((await hashed.post('password/verify',{password:'wrong'})).status,403);
+});
+test('a malformed hash and a forged token are refused', async t=>{
+  const broken = await setup(t,true,{MAIN_PASSWORD:'pbkdf2-sha256$broken',PARENTS_PASSWORD:''});
+  for (const password of ['pbkdf2-sha256$broken','broken']) {
+    assert.equal((await broken.post('password/verify',{password})).status,403);
+  }
+  const {post,login} = await setup(t);
+  const {jwt} = await login('student-test');
+  const [,data,signature] = jwt.split('.');
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const payload = JSON.parse(Buffer.from(data,'base64url'));
+  const valid = async token => (await (await post('session/check',{token})).json()).valid;
+  assert.equal(await valid(jwt),true);
+  assert.equal(await valid([encode({alg:'none',typ:'JWT'}),data,signature].join('.')),false);
+  assert.equal(await valid([jwt.split('.')[0],encode({...payload,role:'parent'}),signature].join('.')),false);
+});
+test('a refused login never says why, and other sites cannot reach it', async t=>{
+  const {post} = await setup(t);
+  const attempts = [
+    {username:'Camille',password:'wrong',appKey:bindings.APP_LOGIN_KEY},
+    {username:'Unknown',password:'student-test',appKey:bindings.APP_LOGIN_KEY},
+    {username:'Camille',password:'student-test',appKey:'wrong'},
+    {username:['Camille'],password:{},appKey:bindings.APP_LOGIN_KEY},
+  ];
+  for (const body of attempts) {
+    const response = await post('login',body,{},'auth.test');
+    assert.equal(response.status,404);
+    assert.equal(await response.text(),'');
+  }
+  const foreign = await post('login',{username:'Camille',password:'student-test',appKey:bindings.APP_LOGIN_KEY},
+    {Origin:'https://other.test'},'auth.test');
+  assert.equal(foreign.status,404);
+  assert.equal(foreign.headers.get('access-control-allow-origin'),null);
 });
 test('unavailable storage is distinct from expired or missing credentials', async t=>{
   const {post}=await setup(t,false);
