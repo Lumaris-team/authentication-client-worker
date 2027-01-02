@@ -85,6 +85,8 @@ async function ensureLoginSchema(db) {
     account TEXT
   )`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_login_attempts_created ON login_attempts(created_at)`).run();
+  // Networks refused by the owner of the account, as fingerprints too.
+  await db.prepare(`CREATE TABLE IF NOT EXISTS blocked_networks (network TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`).run();
   loginSchemaReady = true;
 }
 async function logAttempt(env, network, outcome, channel, account) {
@@ -114,10 +116,33 @@ function logLoginSuccess(account, role, channel, network) {
   }));
 }
 
-// GET-like pagination over successful logins, newest first. `cursor` is the
+// A database failure must not lock the owner out: the password still protects
+// the account.
+async function isNetworkBlocked(env, network) {
+  try {
+    await ensureLoginSchema(env.settings);
+    return !!await env.settings.prepare("SELECT 1 AS blocked FROM blocked_networks WHERE network = ?").bind(network).first();
+  } catch { return false; }
+}
+
+/** Blocks or unblocks the network of one line of the login history. */
+async function changeNetwork(env, { seq, blocked }, current) {
+  if (!Number.isSafeInteger(seq) || typeof blocked !== "boolean") return json({ error: "invalid_request" }, 400);
+  await ensureLoginSchema(env.settings);
+  const row: any = await env.settings.prepare("SELECT network FROM login_attempts WHERE rowid = ?").bind(seq).first();
+  if (!row) return json({ error: "login_not_found" }, 404);
+  if (blocked && row.network === current) return json({ error: "network_is_yours" }, 409);
+  await env.settings.prepare(blocked
+    ? "INSERT OR IGNORE INTO blocked_networks (network) VALUES (?)"
+    : "DELETE FROM blocked_networks WHERE network = ?").bind(row.network).run();
+  return json({ blocked });
+}
+
+// GET-like pagination over logins, newest first: successful ones only, or also
+// the refused ones with `all`. `cursor` is the
 // rowid of the last row of the previous page — each call is a single bounded
 // query, so the scan never runs unbounded through the whole table.
-async function listLogins(env, { cursor, limit, account }) {
+async function listLogins(env, { cursor, limit, account, all }, current) {
   const db = env.settings;
   if (!db?.prepare) return { logins: [], nextCursor: null, hasMore: false };
   try {
@@ -127,10 +152,11 @@ async function listLogins(env, { cursor, limit, account }) {
   }
   const pageSize = Math.min(Math.max(Number.parseInt(limit, 10) || 20, 1), 50);
   const after = /^\d+$/.test(String(cursor ?? "")) ? Number(cursor) : null;
-  const sql = `SELECT rowid AS seq, created_at, channel, account
+  const sql = `SELECT rowid AS seq, created_at, channel, account, outcome, network,
+       EXISTS (SELECT 1 FROM blocked_networks b WHERE b.network = login_attempts.network) AS blocked
      FROM login_attempts
-    WHERE outcome = 'success'
-      ${typeof account === "string" && account ? "AND account = ?" : ""}
+    WHERE ${all === true ? "1 = 1" : "outcome = 'success'"}
+      ${typeof account === "string" && account ? (all === true ? "AND (account = ? OR account IS NULL)" : "AND account = ?") : ""}
       ${after !== null ? "AND rowid < ?" : ""}
     ORDER BY rowid DESC
     LIMIT ?`;
@@ -147,6 +173,11 @@ async function listLogins(env, { cursor, limit, account }) {
       at: row.created_at,
       channel: row.channel === "app" ? "app" : "web",
       account: row.account ?? null,
+      ok: row.outcome === "success",
+      // Short label: enough to recognise a network, not to find its address.
+      network: String(row.network || "").slice(0, 6),
+      blocked: !!row.blocked,
+      current: row.network === current,
     })),
     nextCursor: rows.length ? String(rows[rows.length - 1].seq) : null,
     hasMore,
@@ -296,7 +327,9 @@ async function handle(request, env) {
           return issue(record,secret);
         }
         case "/api/logins":
-          return json(await listLogins(env, body ?? {}));
+          return json(await listLogins(env, body ?? {}, await fingerprint(ip)));
+        case "/api/logins/block":
+   return changeNetwork(env, body ?? {}, await fingerprint(ip));
         default: return notFound();
       }
     }
@@ -305,6 +338,7 @@ async function handle(request, env) {
 
     // Empreinte réseau (jamais l'IP en clair) — sert au rate-limit ET au journal.
     const network = await fingerprint(ip);
+    if (await isNetworkBlocked(env, network)) return reject("network_blocked");
 
     // The iOS app authenticates with a shared app key instead of Turnstile —
     // it cannot render the widget. The website still requires Turnstile.
