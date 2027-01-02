@@ -63,6 +63,32 @@ async function passwordMatches(env, password, stored) {
     ? await sessions(env,"password-check",{password,stored}) === true
     : timingSafeEqualText(password, stored);
 }
+const securityHex = bytes => [...new Uint8Array(bytes)].map(value => value.toString(16).padStart(2, "0")).join("");
+async function securityRequest(env, path, payload) {
+  const secret = await readSecret(env, "SECURITY_SERVICE_SECRET");
+  if (!secret || !env.SECURITY_CLIENT?.fetch) throw new Error("security_unavailable");
+  const body = JSON.stringify(payload);
+  const timestamp = String(Date.now());
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = securityHex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${timestamp}.${body}`)));
+  return env.SECURITY_CLIENT.fetch(new Request(`https://security-client-worker${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Lumaris-Timestamp": timestamp, "X-Lumaris-Signature": signature },
+    body,
+  }));
+}
+async function checkSecurityIp(env, ip) {
+  const response = await securityRequest(env, "/internal/security/ip-check", { ip });
+  if (!response.ok) throw new Error("security_unavailable");
+  const result = await response.json();
+  if (typeof result?.blocked !== "boolean") throw new Error("security_unavailable");
+  return result.blocked;
+}
+async function emitSecurityEvent(env, signal, ip) {
+  try {
+    await securityRequest(env, "/internal/security/events", { signal, ip });
+  } catch { /* Security event delivery is best effort; never logs login data. */ }
+}
 function reject(reason) {
   console.warn(`LOGIN_REJECTED:${reason}`);
   return ghost();
@@ -339,6 +365,13 @@ async function handle(request, env) {
     // Empreinte réseau (jamais l'IP en clair) — sert au rate-limit ET au journal.
     const network = await fingerprint(ip);
     if (await isNetworkBlocked(env, network)) return reject("network_blocked");
+    try {
+      if (await checkSecurityIp(env, ip)) return reject("security_network_blocked");
+    } catch {
+      // The service binding is part of the rollout contract. Fail closed if
+      // the block check cannot be authenticated or answered.
+      return reject("security_unavailable");
+    }
 
     // The iOS app authenticates with a shared app key instead of Turnstile —
     // it cannot render the widget. The website still requires Turnstile.
@@ -399,6 +432,7 @@ async function handle(request, env) {
     }
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(body.username) || body.username !== expectedUsername) {
       await logAttempt(env, network, "username_mismatch", attemptChannel, expectedUsername);
+      await emitSecurityEvent(env, "login_failure", ip);
       return reject("username_mismatch");
     }
     const accountKey = await fingerprint("account:" + expectedUsername);
@@ -424,9 +458,11 @@ async function handle(request, env) {
       role = "parent";
     } else {
       await logAttempt(env, network, "password_mismatch", attemptChannel, expectedUsername);
+      await emitSecurityEvent(env, "login_failure", ip);
       return reject("password_mismatch");
     }
     await logAttempt(env, network, "success", attemptChannel, expectedUsername);
+    await emitSecurityEvent(env, "login_success", ip);
     logLoginSuccess(expectedUsername, role, attemptChannel, network);
     await sessions(env,"clearAttempts",{network});
     const jwtSecret = await readSecret(env,"JWT_SECRET_KEY");

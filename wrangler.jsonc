@@ -10,6 +10,9 @@
   "durable_objects": { "bindings": [{ "name":"AUTH_STATE", "class_name":"SessionRegistry" }] },
   "migrations": [{ "tag":"v1", "new_sqlite_classes":["SessionRegistry"] }],
 
+  // Shared HMAC secret must be provisioned out of band in both Workers.
+  "services": [{ "binding": "SECURITY_CLIENT", "service": "security-client-worker" }],
+
   // Journal des tentatives de connexion — même base D1 `settings` que les
   // autres workers du compte, lue par crons-client-worker pour les alertes.
   "d1_databases": [

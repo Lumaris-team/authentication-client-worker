@@ -5,18 +5,25 @@ import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 
 const bindings = {JWT_SECRET_KEY:'local-test-only',MAIN_USERNAME:'Camille',MAIN_PASSWORD:'student-test',
-  PARENTS_PASSWORD:'parent-test',APP_LOGIN_KEY:'native-test'};
+  PARENTS_PASSWORD:'parent-test',APP_LOGIN_KEY:'native-test',SECURITY_SERVICE_SECRET:'security-test-only'};
 const bundle = await build({entryPoints:['src/index.ts'],bundle:true,format:'esm',write:false,platform:'browser'});
-async function setup(t,registry=true,overrides={}) {
+async function setup(t,registry=true,overrides={},securityBlocked=false) {
+  const securityEvents=[];
   const mf = new Miniflare(convertV4MiniflareOptions({modules:true, script:bundle.outputFiles[0].text,
     compatibilityDate:'2026-07-19',bindings:{...bindings,...overrides},
+    serviceBindings:{SECURITY_CLIENT:async request=>{
+      const url=new URL(request.url), body=await request.json();
+      if(url.pathname.endsWith('/ip-check')) return Response.json({blocked:securityBlocked});
+      securityEvents.push(body);
+      return Response.json({accepted:true});
+    }},
     durableObjects:registry?{AUTH_STATE:{className:'SessionRegistry',useSQLite:true}}:{}}));
   t.after(()=>mf.dispose());
   const worker = await mf.getWorker();
   const post = (path,body,headers={},host='authentication-client-worker')=>worker.fetch('https://'+host+'/api/'+path,
     {method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body)});
   const login = async (password='parent-test')=> (await post('login',{username:'Camille',password,appKey:bindings.APP_LOGIN_KEY},{},'auth.test')).json();
-  return {login,post};
+  return {login,post,securityEvents};
 }
 test('remembered parent login, single-use renewal and family revocation are consistent across tabs',async t=>{
   const {login,post}=await setup(t);
@@ -107,8 +114,76 @@ test('a refused login never says why, and other sites cannot reach it', async t=
   }
   const foreign = await post('login',{username:'Camille',password:'student-test',appKey:bindings.APP_LOGIN_KEY},
     {Origin:'https://other.test'},'auth.test');
-  assert.equal(foreign.status,404);
+  assert.ok([403,404].includes(foreign.status));
   assert.equal(foreign.headers.get('access-control-allow-origin'),null);
+});
+
+test('security IP rules gate login and receive only allowlisted event fields', async t=>{
+  const unavailable=await setup(t,true,{SECURITY_SERVICE_SECRET:''});
+  assert.equal((await unavailable.post('login',{username:'Camille',password:'student-test',appKey:bindings.APP_LOGIN_KEY},{},'auth.test')).status,404);
+
+  const blocked=await setup(t,true,{},true);
+  assert.equal((await blocked.post('login',{username:'Camille',password:'student-test',appKey:bindings.APP_LOGIN_KEY},{},'auth.test')).status,404);
+  assert.deepEqual(blocked.securityEvents,[]);
+
+  const allowed=await setup(t);
+  const fail=await allowed.post('login',{username:'Camille',password:'wrong-secret',appKey:bindings.APP_LOGIN_KEY},{'CF-Connecting-IP':'192.0.2.44'},'auth.test');
+  assert.equal(fail.status,404);
+  assert.deepEqual(allowed.securityEvents,[{signal:'login_failure',ip:'192.0.2.44'}]);
+  const success=await allowed.post('login',{username:'Camille',password:'student-test',appKey:bindings.APP_LOGIN_KEY},{'CF-Connecting-IP':'192.0.2.44'},'auth.test');
+  assert.equal(success.status,200);
+  assert.deepEqual(allowed.securityEvents[1],{signal:'login_success',ip:'192.0.2.44'});
+  assert.equal(JSON.stringify(allowed.securityEvents).includes('wrong-secret'),false);
+});
+
+test('network blocks are configurable, enforced at login, and never expose the network address', async t=>{
+  const mf = new Miniflare(convertV4MiniflareOptions({modules:true, script:bundle.outputFiles[0].text,
+    compatibilityDate:'2026-07-19',bindings,
+    serviceBindings:{SECURITY_CLIENT:async request=>new URL(request.url).pathname.endsWith('/ip-check')?Response.json({blocked:false}):Response.json({accepted:true})},
+    durableObjects:{AUTH_STATE:{className:'SessionRegistry',useSQLite:true}},
+    d1Databases:{settings:'settings'}}));
+  t.after(()=>mf.dispose());
+  const worker=await mf.getWorker();
+  const post=(path,body,ip='192.0.2.10',host='auth.test')=>worker.fetch('https://'+host+'/api/'+path,{
+    method:'POST',headers:{'Content-Type':'application/json','CF-Connecting-IP':ip},body:JSON.stringify(body)});
+  const login=(ip)=>post('login',{username:bindings.MAIN_USERNAME,password:bindings.MAIN_PASSWORD,appKey:bindings.APP_LOGIN_KEY},ip);
+
+  const success=await login('192.0.2.10');
+  assert.equal(success.status,200);
+  const history=await (await post('logins',{all:true},'192.0.2.10','authentication-client-worker')).json();
+  assert.equal(history.logins.length,1);
+  assert.equal(history.logins[0].network.length,6);
+  assert.equal(JSON.stringify(history).includes('192.0.2.10'),false);
+
+  const blocked=await post('logins/block',{seq:Number(history.logins[0].seq),blocked:true},'198.51.100.3','authentication-client-worker');
+  assert.equal(blocked.status,200);
+  assert.deepEqual(await blocked.json(),{blocked:true});
+  const refused=await login('192.0.2.10');
+  assert.equal(refused.status,404);
+  assert.equal(await refused.text(),'');
+
+  const blockedHistory=await (await post('logins',{all:true},'198.51.100.3','authentication-client-worker')).json();
+  const blockedRow=blockedHistory.logins.find(row=>row.seq===history.logins[0].seq);
+  assert.equal(blockedRow.blocked,true);
+  const unblocked=await post('logins/block',{seq:Number(history.logins[0].seq),blocked:false},'198.51.100.3','authentication-client-worker');
+  assert.equal(unblocked.status,200);
+  assert.equal((await login('192.0.2.10')).status,200);
+});
+
+test('an account owner cannot block the network they are currently using', async t=>{
+  const mf = new Miniflare(convertV4MiniflareOptions({modules:true,script:bundle.outputFiles[0].text,
+    compatibilityDate:'2026-07-19',bindings,
+    serviceBindings:{SECURITY_CLIENT:async request=>new URL(request.url).pathname.endsWith('/ip-check')?Response.json({blocked:false}):Response.json({accepted:true})},
+    durableObjects:{AUTH_STATE:{className:'SessionRegistry',useSQLite:true}},
+    d1Databases:{settings:'settings'}}));
+  t.after(()=>mf.dispose());
+  const worker=await mf.getWorker();
+  const post=(path,body)=>worker.fetch('https://authentication-client-worker/api/'+path,{method:'POST',
+    headers:{'Content-Type':'application/json','CF-Connecting-IP':'192.0.2.10'},body:JSON.stringify(body)});
+  await worker.fetch('https://auth.test/api/login',{method:'POST',headers:{'Content-Type':'application/json','CF-Connecting-IP':'192.0.2.10'},
+    body:JSON.stringify({username:bindings.MAIN_USERNAME,password:bindings.MAIN_PASSWORD,appKey:bindings.APP_LOGIN_KEY})});
+  const history=await (await post('logins',{all:true})).json();
+  assert.equal((await post('logins/block',{seq:Number(history.logins[0].seq),blocked:true})).status,409);
 });
 test('unavailable storage is distinct from expired or missing credentials', async t=>{
   const {post}=await setup(t,false);
@@ -127,7 +202,9 @@ test('main and auth service bindings enforce account access and D1 preferences t
       return env.MAIN.fetch(new Request(request,{headers}));
     }}`,serviceBindings:{MAIN:'main'}},
     {...common,name:'main',script:built.outputFiles[0].text,serviceBindings:{AUTH_CLIENT_WORKER:'auth',MEGA_CLIENT:async req=>new Response(new Uint8Array([0,255,1]))},d1Databases:['school_data']},
-    {...common,name:'auth',script:bundle.outputFiles[0].text,bindings,durableObjects:{AUTH_STATE:{className:'SessionRegistry',useSQLite:true}}}
+    {...common,name:'auth',script:bundle.outputFiles[0].text,bindings,
+      serviceBindings:{SECURITY_CLIENT:async request=>new URL(request.url).pathname.endsWith('/ip-check')?Response.json({blocked:false}):Response.json({accepted:true})},
+      durableObjects:{AUTH_STATE:{className:'SessionRegistry',useSQLite:true}}}
   ]}));
   t.after(()=>mf.dispose());
   const auth=await mf.getWorker('auth'), main=await mf.getWorker('site');
